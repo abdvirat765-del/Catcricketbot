@@ -1,5 +1,5 @@
+
 import os
-import random
 import threading
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -17,22 +17,34 @@ def start_health_server():
     web_app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 # --- Game State ---
-games = {}
+games = {}          # chat_id -> game state
+dm_bowlers = {}     # bowler_user_id -> active group chat_id
 
 OVER_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 10, 15, 20]
 WICKET_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
-def number_kb() -> InlineKeyboardMarkup:
+def group_bat_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(str(i), callback_data=f"ball_{i}") for i in range(1, 4)],
-        [InlineKeyboardButton(str(i), callback_data=f"ball_{i}") for i in range(4, 7)]
+        [InlineKeyboardButton(str(i), callback_data=f"gbat_{i}") for i in range(1, 4)],
+        [InlineKeyboardButton(str(i), callback_data=f"gbat_{i}") for i in range(4, 7)]
+    ])
+
+def dm_bowl_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(str(i), callback_data=f"dmbowl_{i}") for i in range(1, 4)],
+        [InlineKeyboardButton(str(i), callback_data=f"dmbowl_{i}") for i in range(4, 7)]
     ])
 
 def format_overs_balls(overs: int, balls: int) -> str:
     return f"{overs}.{balls}"
 
+def is_reverse_pair_no_ball(b_num: int, bowl_num: int, no_ball_on: bool) -> bool:
+    if not no_ball_on:
+        return False
+    return (b_num == 1 and bowl_num == 6) or (b_num == 6 and bowl_num == 1)
+
 def team_setup_kb(game: dict) -> InlineKeyboardMarkup:
-    nb_label = "No-Ball: ON ✅" if game["no_ball"] else "No-Ball: OFF ❌"
+    nb_label = "No-Ball (1-6 / 6-1): ON ✅" if game["no_ball"] else "No-Ball (1-6 / 6-1): OFF ❌"
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(f"Join Team A ({len(game['team_a'])})", callback_data="join_a"),
@@ -65,11 +77,12 @@ def wickets_picker_kb() -> InlineKeyboardMarkup:
 def format_team_setup(game: dict) -> str:
     a_names = ", ".join(game["team_a"].values()) or "_None yet_"
     b_names = ", ".join(game["team_b"].values()) or "_None yet_"
-    nb_status = "ON (Team Only)" if game["no_ball"] else "OFF"
+    nb_status = "ON (1-6 & 6-1 = No-Ball)" if game["no_ball"] else "OFF"
     return (
         f"🏟️ **Team vs Team Match Setup**\n"
         f"• **Overs:** `{game['overs_limit']}` | **Wickets:** `{game['max_wickets']}` (Auto All-Out)\n"
-        f"• **No-Ball:** `{nb_status}` | **Uneven Teams:** Allowed\n\n"
+        f"• **No-Ball (Team Only):** `{nb_status}` | **Uneven Teams:** Allowed\n"
+        f"• **Controls:** Batsman in **Group**, Bowler in **Bot DM**\n\n"
         f"**Team A ({len(game['team_a'])}):** {a_names}\n"
         f"**Team B ({len(game['team_b'])}):** {b_names}"
     )
@@ -83,17 +96,88 @@ def solo_lobby_kb(game: dict) -> InlineKeyboardMarkup:
         ]
     ])
 
+def format_solo_lobby(game: dict) -> str:
+    names = ", ".join(game["players"].values())
+    return (
+        f"🏏 **Open Solo / 1v1 Lobby**\n"
+        f"Entha mandina join avvacchu! (Batsman in Group, Bowler in Bot DM)\n\n"
+        f"**Joined ({len(game['players'])}):** {names}"
+    )
+
+async def send_dm_bowl_prompt(context: ContextTypes.DEFAULT_TYPE, bowler_id: int, bowler_name: str, batter_name: str, chat_id: int, note: str = ""):
+    dm_bowlers[bowler_id] = chat_id
+    msg = (
+        f"🎯 **Your Turn to Bowl!** (Batter: **{batter_name}**)\n"
+        f"{note + chr(10) if note else ''}"
+        f"1–6 lo nee bowling number select chey:"
+    )
+    try:
+        await context.bot.send_message(
+            chat_id=bowler_id,
+            text=msg,
+            reply_markup=dm_bowl_kb(),
+            parse_mode="Markdown"
+        )
+        return True
+    except Exception:
+        return False
+
+def clear_chat_bowlers(chat_id: int):
+    to_remove = [uid for uid, cid in dm_bowlers.items() if cid == chat_id]
+    for uid in to_remove:
+        dm_bowlers.pop(uid, None)
+
+# --- Commands ---
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if update.effective_chat.type == "private" and uid in dm_bowlers:
+        cid = dm_bowlers[uid]
+        game = games.get(cid)
+        if game and game.get("mode") == "playing_team":
+            bat_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
+            bowl_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
+            bat_name = bat_list[game["bat_idx"]][1]
+            bowl_id, bowl_name = bowl_list[game["bowl_idx"]]
+            if bowl_id == uid:
+                await update.message.reply_text(
+                    f"🎯 **DM Connected!** Batter: **{bat_name}**\n1–6 lo nee bowl number select chey:",
+                    reply_markup=dm_bowl_kb(),
+                    parse_mode="Markdown"
+                )
+                return
+
     await update.message.reply_text(
         "🏏 **Cricket Bot Online (24/7)!**\n\n"
-        "• `/team_match` — Uneven Teams OK, Overs `1–20`, Manual Wickets + Auto All-Out, No-Ball ON/OFF\n"
-        "• `/solo` — Open Solo / 1v1 Lobby (entha mandina join avvacchu)",
+        "• `/team_match` — Team vs Team (Uneven OK, Overs `1–20`, Manual Wickets + Auto All-Out, No-Ball `1-6 / 6-1`)\n"
+        "• `/solo` — Open Solo / 1v1 Lobby\n"
+        "• `/rules` — Match rules\n"
+        "• `/cancel` — Cancel match/lobby",
         parse_mode="Markdown"
     )
+
+async def rules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📜 **Match Rules**\n\n"
+        "• **Group + DM:** Batsman **Group** lo number vestadu, Bowler **Bot DM** lo number vestadu.\n"
+        "• **No-Ball (Team Match Only):** `ON` unte `1–6` or `6–1` padithe **NO BALL** (`+1` run, no wicket, ball not counted).\n"
+        "• **Auto All-Out:** `min(max_wickets, batting_team_size)` wickets padagane automatic all-out.\n"
+        "• **Uneven Teams:** Team sizes equal avvalsina avasaram ledu.",
+        parse_mode="Markdown"
+    )
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if chat_id in games:
+        del games[chat_id]
+        clear_chat_bowlers(chat_id)
+        await update.message.reply_text("🛑 Match / lobby cancelled.")
+    else:
+        await update.message.reply_text("ℹ️ Active match/lobby emi ledu.")
 
 async def team_match_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     user = update.effective_user
+    clear_chat_bowlers(chat_id)
     games[chat_id] = {
         "mode": "team_setup",
         "host": user.id,
@@ -112,6 +196,7 @@ async def team_match_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def solo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     user = update.effective_user
+    clear_chat_bowlers(chat_id)
     games[chat_id] = {
         "mode": "solo_lobby",
         "host": user.id,
@@ -119,9 +204,7 @@ async def solo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "no_ball": False,
     }
     await update.message.reply_text(
-        f"🏏 **Open Solo / 1v1 Lobby** (Host: {user.first_name})\n"
-        f"Entha mandina join avvacchu!\n\n"
-        f"**Joined (1):** {user.first_name}",
+        format_solo_lobby(games[chat_id]),
         reply_markup=solo_lobby_kb(games[chat_id]),
         parse_mode="Markdown"
     )
@@ -139,7 +222,8 @@ def end_or_switch_innings(game: dict, reason: str):
         game["wickets"] = 0
         game["overs"] = 0
         game["balls"] = 0
-        game["moves"] = {}
+        game["bat_move"] = None
+        game["bowl_move"] = None
 
         next_bat_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
         next_bowl_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
@@ -152,7 +236,8 @@ def end_or_switch_innings(game: dict, reason: str):
             f"🎯 **Target for Team {game['batting_team']}:** `{game['target']}` runs "
             f"(in `{game['overs_limit']}` overs, `{eff_wkts}` wkts)\n\n"
             f"🔄 **Innings 2: Team {game['batting_team']} Batting**\n"
-            f"🏏 Striker: **{next_bat}** | 🎯 Bowler: **{next_bowl}**:"
+            f"🏏 Batsman (Group): **{next_bat}** | 🎯 Bowler (Bot DM): **{next_bowl}**\n"
+            f"Batsman group lo 1–6 select cheyandi:"
         )
         return False, text
 
@@ -164,13 +249,237 @@ def end_or_switch_innings(game: dict, reason: str):
     )
     return True, text
 
+async def resolve_team_delivery(context: ContextTypes.DEFAULT_TYPE, chat_id: int, group_msg_chat_id: int, group_msg_id: int, game: dict):
+    bat_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
+    bowl_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
+
+    bat_id, bat_name = bat_list[game["bat_idx"]]
+    bowl_id, bowl_name = bowl_list[game["bowl_idx"]]
+
+    b_num = game["bat_move"]
+    bowl_num = game["bowl_move"]
+    game["bat_move"] = None
+    game["bowl_move"] = None
+
+    eff_wkts = min(game["max_wickets"], len(bat_list))
+
+    # Check 1-6 or 6-1 No-Ball (only when No-Ball ON in team mode)
+    if is_reverse_pair_no_ball(b_num, bowl_num, game["no_ball"]):
+        game["score"] += 1
+        ov_str = format_overs_balls(game["overs"], game["balls"])
+
+        if game["innings"] == 2 and game["score"] >= game["target"]:
+            win_team = "Team A" if game["batting_team"] == "A" else "Team B"
+            del games[chat_id]
+            clear_chat_bowlers(chat_id)
+            await context.bot.edit_message_text(
+                chat_id=group_msg_chat_id,
+                message_id=group_msg_id,
+                text=(
+                    f"🚨 **NO BALL! ({b_num}–{bowl_num})** (+1 Extra Run)\n"
+                    f"**Team {game['batting_team']} Score:** `{game['score']}/{game['wickets']}` (`{ov_str}/{game['overs_limit']}` ov)\n\n"
+                    f"🏆 **{win_team}** chased the target and won!"
+                ),
+                parse_mode="Markdown"
+            )
+            return
+
+        game["bowl_idx"] = (game["bowl_idx"] + 1) % len(bowl_list)
+        next_bowl_id, next_bowl_name = bowl_list[game["bowl_idx"]]
+        tgt = f" | Target: `{game['target']}`" if game["target"] else ""
+        dm_ok = await send_dm_bowl_prompt(context, next_bowl_id, next_bowl_name, bat_name, chat_id, "🚨 No-Ball extra delivery!")
+        dm_hint = "" if dm_ok else f"\n⚠️ _{next_bowl_name}, Bot DM open chesi /start kottu._"
+
+        await context.bot.edit_message_text(
+            chat_id=group_msg_chat_id,
+            message_id=group_msg_id,
+            text=(
+                f"🚨 **NO BALL! ({b_num} vs {bowl_num})** (+1 Run, Wicket Safe, Ball Not Counted)\n"
+                f"Score: **`{game['score']}/{game['wickets']}`** (Max `{eff_wkts}`) | Overs: `{ov_str}/{game['overs_limit']}`{tgt}\n"
+                f"🏏 Batsman (Group): **{bat_name}** | 🎯 Next Bowler (DM): **{next_bowl_name}**{dm_hint}\n"
+                f"Batsman group lo 1–6 select cheyandi:"
+            ),
+            reply_markup=group_bat_kb(),
+            parse_mode="Markdown"
+        )
+        return
+
+    # Valid ball: advance overs/balls
+    game["balls"] += 1
+    if game["balls"] >= 6:
+        game["overs"] += 1
+        game["balls"] = 0
+
+    ov_str = format_overs_balls(game["overs"], game["balls"])
+
+    if b_num == bowl_num:
+        game["wickets"] += 1
+        if len(bat_list) > 1:
+            game["bat_idx"] = (game["bat_idx"] + 1) % len(bat_list)
+
+        if game["wickets"] >= eff_wkts:
+            is_over, msg = end_or_switch_innings(game, "AUTO ALL OUT")
+            if is_over:
+                del games[chat_id]
+                clear_chat_bowlers(chat_id)
+                await context.bot.edit_message_text(
+                    chat_id=group_msg_chat_id,
+                    message_id=group_msg_id,
+                    text=f"☝️ **OUT!** (Group Bat `{b_num}` vs DM Bowl `{bowl_num}`)\n\n" + msg,
+                    parse_mode="Markdown"
+                )
+            else:
+                nb_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
+                nbo_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
+                await send_dm_bowl_prompt(context, nbo_list[0][0], nbo_list[0][1], nb_list[0][1], chat_id)
+                await context.bot.edit_message_text(
+                    chat_id=group_msg_chat_id,
+                    message_id=group_msg_id,
+                    text=f"☝️ **OUT!** (Group Bat `{b_num}` vs DM Bowl `{bowl_num}`)\n\n" + msg,
+                    reply_markup=group_bat_kb(),
+                    parse_mode="Markdown"
+                )
+            return
+
+        if game["overs"] >= game["overs_limit"]:
+            is_over, msg = end_or_switch_innings(game, "OVERS COMPLETED")
+            if is_over:
+                del games[chat_id]
+                clear_chat_bowlers(chat_id)
+                await context.bot.edit_message_text(
+                    chat_id=group_msg_chat_id,
+                    message_id=group_msg_id,
+                    text=f"☝️ **OUT!** (Group Bat `{b_num}` vs DM Bowl `{bowl_num}`)\n\n" + msg,
+                    parse_mode="Markdown"
+                )
+            else:
+                nb_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
+                nbo_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
+                await send_dm_bowl_prompt(context, nbo_list[0][0], nbo_list[0][1], nb_list[0][1], chat_id)
+                await context.bot.edit_message_text(
+                    chat_id=group_msg_chat_id,
+                    message_id=group_msg_id,
+                    text=f"☝️ **OUT!** (Group Bat `{b_num}` vs DM Bowl `{bowl_num}`)\n\n" + msg,
+                    reply_markup=group_bat_kb(),
+                    parse_mode="Markdown"
+                )
+            return
+
+        next_bat_name = bat_list[game["bat_idx"]][1]
+        game["bowl_idx"] = (game["bowl_idx"] + 1) % len(bowl_list)
+        next_bowl_id, next_bowl_name = bowl_list[game["bowl_idx"]]
+        tgt = f" | Target: `{game['target']}`" if game["target"] else ""
+        dm_ok = await send_dm_bowl_prompt(context, next_bowl_id, next_bowl_name, next_bat_name, chat_id)
+        dm_hint = "" if dm_ok else f"\n⚠️ _{next_bowl_name}, Bot DM open chesi /start kottu._"
+
+        await context.bot.edit_message_text(
+            chat_id=group_msg_chat_id,
+            message_id=group_msg_id,
+            text=(
+                f"☝️ **WICKET!** {bat_name} OUT (Group Bat `{b_num}` vs DM Bowl `{bowl_num}`)\n"
+                f"Score: **`{game['score']}/{game['wickets']}`** (All-Out at `{eff_wkts}`) | Overs: `{ov_str}/{game['overs_limit']}`{tgt}\n"
+                f"🏏 Next Batsman (Group): **{next_bat_name}** | 🎯 Bowler (DM): **{next_bowl_name}**{dm_hint}\n"
+                f"Batsman group lo 1–6 select cheyandi:"
+            ),
+            reply_markup=group_bat_kb(),
+            parse_mode="Markdown"
+        )
+    else:
+        game["score"] += b_num
+        if game["innings"] == 2 and game["score"] >= game["target"]:
+            win_team = "Team A" if game["batting_team"] == "A" else "Team B"
+            del games[chat_id]
+            clear_chat_bowlers(chat_id)
+            await context.bot.edit_message_text(
+                chat_id=group_msg_chat_id,
+                message_id=group_msg_id,
+                text=(
+                    f"🏏 Group Bat: `{b_num}` | 🎯 DM Bowl: `{bowl_num}`\n"
+                    f"Score: **`{game['score']}/{game['wickets']}`** | Overs: `{ov_str}/{game['overs_limit']}` (Target chased!)\n"
+                    f"🏆 **{win_team}** won the match!"
+                ),
+                parse_mode="Markdown"
+            )
+            return
+
+        if game["overs"] >= game["overs_limit"]:
+            is_over, msg = end_or_switch_innings(game, "OVERS COMPLETED")
+            if is_over:
+                del games[chat_id]
+                clear_chat_bowlers(chat_id)
+                await context.bot.edit_message_text(
+                    chat_id=group_msg_chat_id,
+                    message_id=group_msg_id,
+                    text=f"🏏 Group Bat: `{b_num}` | 🎯 DM Bowl: `{bowl_num}`\n\n" + msg,
+                    parse_mode="Markdown"
+                )
+            else:
+                nb_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
+                nbo_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
+                await send_dm_bowl_prompt(context, nbo_list[0][0], nbo_list[0][1], nb_list[0][1], chat_id)
+                await context.bot.edit_message_text(
+                    chat_id=group_msg_chat_id,
+                    message_id=group_msg_id,
+                    text=f"🏏 Group Bat: `{b_num}` | 🎯 DM Bowl: `{bowl_num}`\n\n" + msg,
+                    reply_markup=group_bat_kb(),
+                    parse_mode="Markdown"
+                )
+            return
+
+        game["bowl_idx"] = (game["bowl_idx"] + 1) % len(bowl_list)
+        next_bowl_id, next_bowl_name = bowl_list[game["bowl_idx"]]
+        tgt = f" | Target: `{game['target']}`" if game["target"] else ""
+        dm_ok = await send_dm_bowl_prompt(context, next_bowl_id, next_bowl_name, bat_name, chat_id)
+        dm_hint = "" if dm_ok else f"\n⚠️ _{next_bowl_name}, Bot DM open chesi /start kottu._"
+
+        await context.bot.edit_message_text(
+            chat_id=group_msg_chat_id,
+            message_id=group_msg_id,
+            text=(
+                f"🏏 Group Bat: `{b_num}` | 🎯 DM Bowl: `{bowl_num}`\n"
+                f"Score: **`{game['score']}/{game['wickets']}`** (All-Out at `{eff_wkts}`) | Overs: `{ov_str}/{game['overs_limit']}`{tgt}\n"
+                f"🏏 Batsman (Group): **{bat_name}** | 🎯 Next Bowler (DM): **{next_bowl_name}**{dm_hint}\n"
+                f"Batsman group lo 1–6 select cheyandi:"
+            ),
+            reply_markup=group_bat_kb(),
+            parse_mode="Markdown"
+        )
+
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    chat_id = query.message.chat_id
     user = query.from_user
     data = query.data
 
+    # --- Bowler selection in Bot DM ---
+    if data.startswith("dmbowl_"):
+        num = int(data.split("_")[1])
+        chat_id = dm_bowlers.get(user.id)
+        if not chat_id or chat_id not in games:
+            await query.edit_message_text("ℹ️ Active team bowling turn emi ledu.")
+            return
+
+        game = games[chat_id]
+        if game.get("mode") != "playing_team":
+            await query.edit_message_text("ℹ️ Match already ended or changed.")
+            return
+
+        bowl_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
+        bowl_id, bowl_name = bowl_list[game["bowl_idx"]]
+        if user.id != bowl_id:
+            await query.edit_message_text("ℹ️ Ippudu mee bowling turn kadu.")
+            return
+
+        game["bowl_move"] = num
+        await query.edit_message_text(f"✅ Bowl `{num}` locked! Group lo result chudandi.")
+
+        if game.get("bat_move") is not None and "group_msg" in game:
+            g_cid, g_mid = game["group_msg"]
+            await resolve_team_delivery(context, chat_id, g_cid, g_mid, game)
+        return
+
+    # --- Group callbacks ---
+    chat_id = query.message.chat_id
     if chat_id not in games:
         return
     game = games[chat_id]
@@ -240,24 +549,29 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "balls": 0,
                 "innings": 1,
                 "target": None,
-                "moves": {}
+                "bat_move": None,
+                "bowl_move": None,
+                "group_msg": (query.message.chat_id, query.message.message_id)
             }
             g = games[chat_id]
             bat_name = a_list[0][1]
-            bowl_name = b_list[0][1]
-            nb_txt = "ON" if g["no_ball"] else "OFF"
+            bowl_id, bowl_name = b_list[0]
+            nb_txt = "ON (1-6 & 6-1)" if g["no_ball"] else "OFF"
+
+            dm_ok = await send_dm_bowl_prompt(context, bowl_id, bowl_name, bat_name, chat_id)
+            dm_hint = "" if dm_ok else f"\n⚠️ _{bowl_name}, Bot DM open chesi /start kottu._"
 
             await query.edit_message_text(
                 f"🏟️ **Team Match Started!** (A: {len(a_list)} vs B: {len(b_list)})\n"
                 f"Overs: `{g['overs_limit']}` | Max Wkts: `{g['max_wickets']}` (All-Out at `{eff_wkts}`) | No-Ball: `{nb_txt}`\n\n"
                 f"**Innings 1 — Team A Batting**\n"
-                f"🏏 Striker: **{bat_name}** | 🎯 Bowler: **{bowl_name}**\n"
-                f"1–6 select cheyandi:",
-                reply_markup=number_kb(),
+                f"🏏 Batsman (Group): **{bat_name}** | 🎯 Bowler (Bot DM): **{bowl_name}**{dm_hint}\n"
+                f"Batsman group lo 1–6 select cheyandi:",
+                reply_markup=group_bat_kb(),
                 parse_mode="Markdown"
             )
 
-    elif game["mode"] == "playing_team" and data.startswith("ball_"):
+    elif game["mode"] == "playing_team" and data.startswith("gbat_"):
         num = int(data.split("_")[1])
         bat_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
         bowl_list = game["team_b"] if game["batting_team"] == "A" else game["team_a"]
@@ -265,133 +579,24 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bat_id, bat_name = bat_list[game["bat_idx"]]
         bowl_id, bowl_name = bowl_list[game["bowl_idx"]]
 
-        if user.id not in (bat_id, bowl_id):
-            await query.answer("Prastutam strike batter & bowler matrame move cheyali!", show_alert=True)
-            return
-        if user.id in game["moves"]:
-            await query.answer("Already move chesav!", show_alert=True)
+        if user.id != bat_id:
+            await query.answer(f"Ippudu {bat_name} batting turn! Mee turn kadu.", show_alert=True)
             return
 
-        game["moves"][user.id] = num
-        if len(game["moves"]) < 2:
-            await query.answer(f"Picked {num}. Waiting for other player...")
+        game["bat_move"] = num
+        game["group_msg"] = (query.message.chat_id, query.message.message_id)
+
+        if game.get("bowl_move") is None:
+            await query.answer(f"Bat `{num}` locked! Bowler ({bowl_name}) Bot DM lo bowl cheyali.")
             return
 
-        b_num = game["moves"][bat_id]
-        bowl_num = game["moves"][bowl_id]
-        game["moves"] = {}
-
-        if game["no_ball"] and (random.random() < 0.15):
-            game["score"] += 1
-            ov_str = format_overs_balls(game["overs"], game["balls"])
-            eff_wkts = min(game["max_wickets"], len(bat_list))
-
-            if game["innings"] == 2 and game["score"] >= game["target"]:
-                win_team = "Team A" if game["batting_team"] == "A" else "Team B"
-                del games[chat_id]
-                await query.edit_message_text(
-                    f"🚨 **NO BALL!** (+1 Extra Run)\n"
-                    f"**Team {game['batting_team']} Score:** `{game['score']}/{game['wickets']}` (`{ov_str}/{game['overs_limit']}` ov)\n\n"
-                    f"🏆 **{win_team}** chased the target and won!",
-                    parse_mode="Markdown"
-                )
-                return
-
-            game["bowl_idx"] = (game["bowl_idx"] + 1) % len(bowl_list)
-            next_bowl = bowl_list[game["bowl_idx"]][1]
-            tgt = f" | Target: `{game['target']}`" if game["target"] else ""
-            await query.edit_message_text(
-                f"🚨 **NO BALL!** (+1 Run, No Wicket, Ball Not Counted)\n"
-                f"🏏 {bat_name}: `{b_num}` | 🎯 {bowl_name}: `{bowl_num}`\n"
-                f"Score: **`{game['score']}/{game['wickets']}`** (Max `{eff_wkts}`) | Overs: `{ov_str}/{game['overs_limit']}`{tgt}\n"
-                f"Extra Ball — Bowler: **{next_bowl}**:",
-                reply_markup=number_kb(),
-                parse_mode="Markdown"
-            )
-            return
-
-        game["balls"] += 1
-        if game["balls"] >= 6:
-            game["overs"] += 1
-            game["balls"] = 0
-
-        ov_str = format_overs_balls(game["overs"], game["balls"])
-        eff_wkts = min(game["max_wickets"], len(bat_list))
-
-        if b_num == bowl_num:
-            game["wickets"] += 1
-            if len(bat_list) > 1:
-                game["bat_idx"] = (game["bat_idx"] + 1) % len(bat_list)
-
-            if game["wickets"] >= eff_wkts:
-                is_over, msg = end_or_switch_innings(game, "AUTO ALL OUT")
-                if is_over:
-                    del games[chat_id]
-                    await query.edit_message_text(f"☝️ **OUT!** ({b_num} vs {bowl_num})\n\n" + msg, parse_mode="Markdown")
-                else:
-                    await query.edit_message_text(f"☝️ **OUT!** ({b_num} vs {bowl_num})\n\n" + msg, reply_markup=number_kb(), parse_mode="Markdown")
-                return
-
-            if game["overs"] >= game["overs_limit"]:
-                is_over, msg = end_or_switch_innings(game, "OVERS COMPLETED")
-                if is_over:
-                    del games[chat_id]
-                    await query.edit_message_text(f"☝️ **OUT!** ({b_num} vs {bowl_num})\n\n" + msg, parse_mode="Markdown")
-                else:
-                    await query.edit_message_text(f"☝️ **OUT!** ({b_num} vs {bowl_num})\n\n" + msg, reply_markup=number_kb(), parse_mode="Markdown")
-                return
-
-            next_bat = bat_list[game["bat_idx"]][1]
-            game["bowl_idx"] = (game["bowl_idx"] + 1) % len(bowl_list)
-            next_bowl = bowl_list[game["bowl_idx"]][1]
-            tgt = f" | Target: `{game['target']}`" if game["target"] else ""
-            await query.edit_message_text(
-                f"☝️ **WICKET!** {bat_name} OUT ({b_num} vs {bowl_num})\n"
-                f"Score: **`{game['score']}/{game['wickets']}`** (All-Out at `{eff_wkts}`) | Overs: `{ov_str}/{game['overs_limit']}`{tgt}\n"
-                f"Next Batter: **{next_bat}** | Bowler: **{next_bowl}**:",
-                reply_markup=number_kb(),
-                parse_mode="Markdown"
-            )
-        else:
-            game["score"] += b_num
-            if game["innings"] == 2 and game["score"] >= game["target"]:
-                win_team = "Team A" if game["batting_team"] == "A" else "Team B"
-                del games[chat_id]
-                await query.edit_message_text(
-                    f"🏏 {bat_name}: `{b_num}` | 🎯 {bowl_name}: `{bowl_num}`\n"
-                    f"Score: **`{game['score']}/{game['wickets']}`** | Overs: `{ov_str}/{game['overs_limit']}` (Target chased!)\n"
-                    f"🏆 **{win_team}** won the match!",
-                    parse_mode="Markdown"
-                )
-                return
-
-            if game["overs"] >= game["overs_limit"]:
-                is_over, msg = end_or_switch_innings(game, "OVERS COMPLETED")
-                if is_over:
-                    del games[chat_id]
-                    await query.edit_message_text(f"🏏 {bat_name}: `{b_num}` | 🎯 {bowl_name}: `{bowl_num}`\n\n" + msg, parse_mode="Markdown")
-                else:
-                    await query.edit_message_text(f"🏏 {bat_name}: `{b_num}` | 🎯 {bowl_name}: `{bowl_num}`\n\n" + msg, reply_markup=number_kb(), parse_mode="Markdown")
-                return
-
-            game["bowl_idx"] = (game["bowl_idx"] + 1) % len(bowl_list)
-            next_bowl = bowl_list[game["bowl_idx"]][1]
-            tgt = f" | Target: `{game['target']}`" if game["target"] else ""
-            await query.edit_message_text(
-                f"🏏 {bat_name}: `{b_num}` | 🎯 {bowl_name}: `{bowl_num}`\n"
-                f"Score: **`{game['score']}/{game['wickets']}`** (All-Out at `{eff_wkts}`) | Overs: `{ov_str}/{game['overs_limit']}`{tgt}\n"
-                f"Next Bowler: **{next_bowl}**:",
-                reply_markup=number_kb(),
-                parse_mode="Markdown"
-            )
+        await resolve_team_delivery(context, chat_id, query.message.chat_id, query.message.message_id, game)
 
     elif game["mode"] == "solo_lobby":
         if data == "join_solo_pool":
             game["players"][user.id] = user.first_name
-            names = ", ".join(game["players"].values())
             await query.edit_message_text(
-                f"🏏 **Open Solo / 1v1 Lobby**\nEntha mandina join avvacchu!\n\n"
-                f"**Joined ({len(game['players'])}):** {names}",
+                format_solo_lobby(game),
                 reply_markup=solo_lobby_kb(game),
                 parse_mode="Markdown"
             )
@@ -413,6 +618,8 @@ def main():
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("rules", rules_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("team_match", team_match_cmd))
     app.add_handler(CommandHandler("solo", solo_cmd))
     app.add_handler(CallbackQueryHandler(callbacks))
@@ -421,4 +628,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-  
