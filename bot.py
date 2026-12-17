@@ -26,12 +26,9 @@ def start_health_server():
 # --- Game & GIF State ---
 games = {}          # chat_id -> game state
 dm_bowlers = {}     # bowler_user_id -> active group chat_id
-pending_gif_set = {}  # user_id -> {"number": int, "expires_at": float}
+pending_gif_set = {}  # user_id -> {"chat_id": int, "number": int, "expires_at": float}
+chat_gifs = {}        # chat_id -> {0: file_id, ...}
 
-# Per-chat GIF mappings for numbers 0..6: chat_id -> {0: file_id_or_url, ...}
-chat_gifs = {}
-
-# Fallback text animations for 0..6
 SHOT_ANIMATIONS = {
     0: [
         "Bowler runs in... `•──────🏏`",
@@ -174,7 +171,6 @@ async def play_shot_animation(
     b_num: int,
     allow_gifs: bool,
 ):
-    # If GIFs permission is ON and a GIF is configured for b_num in this chat, send GIF
     configured_gif = chat_gifs.get(chat_id, {}).get(b_num)
     if allow_gifs and configured_gif:
         try:
@@ -186,7 +182,6 @@ async def play_shot_animation(
             )
             return
         except Exception:
-            # Fallback to text animation if GIF fails
             pass
 
     frames = SHOT_ANIMATIONS.get(b_num, SHOT_ANIMATIONS[1])
@@ -205,7 +200,6 @@ async def play_shot_animation(
         if idx < len(frames) - 1:
             await asyncio.sleep(0.55)
 
-# --- Commands ---
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if update.effective_chat.type == "private" and uid in dm_bowlers:
@@ -228,7 +222,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "**Cricket Bot Online (24/7)**\n\n"
         "• `/team_match` — Create Team vs Team match\n"
         "• `/solo` — Create Open Solo / 1v1 lobby\n"
-        "• `/setgif <0-6>` — Set custom GIF for number `0–6` (reply to a GIF or send a GIF next)\n"
+        "• `/setgif <0-6>` — Set custom GIF for number `0–6`\n"
         "• `/gifs` — View configured `0–6` GIFs in this chat\n"
         "• `/rules` — View match rules\n"
         "• `/cancel` — Cancel active match or lobby",
@@ -251,7 +245,6 @@ async def setgif_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Number must be between `0` and `6`.", parse_mode="Markdown")
         return
 
-    # Case 1: Replying directly to a GIF/animation
     replied = update.message.reply_to_message
     if replied and replied.animation:
         chat_gifs.setdefault(chat_id, {})[num] = replied.animation.file_id
@@ -261,7 +254,6 @@ async def setgif_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Case 2: Wait for next GIF sent by this user
     loop = asyncio.get_running_loop()
     pending_gif_set[user_id] = {
         "chat_id": chat_id,
@@ -509,4 +501,13 @@ async def resolve_team_delivery(context: ContextTypes.DEFAULT_TYPE, chat_id: int
                     text=f"**OUT!** (Group Bat `{b_num}` vs DM Bowl `{bowl_num}`)\n\n" + msg,
                     parse_mode="Markdown"
                 )
-         
+            return
+
+        if game["balls_bowled"] >= game["balls_limit"]:
+            is_over, msg = end_or_switch_innings(game, "BALLS COMPLETED")
+            if is_over:
+                del games[chat_id]
+                clear_chat_bowlers(chat_id)
+                await context.bot.send_message(
+                    chat_id=group_msg_chat_id,
+                    
