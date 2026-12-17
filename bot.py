@@ -12,7 +12,6 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# --- Health Server (for Render Web Service port binding) ---
 web_app = Flask(__name__)
 
 @web_app.route("/")
@@ -23,11 +22,10 @@ def start_health_server():
     port = int(os.environ.get("PORT", "10000"))
     web_app.run(host="0.0.0.0", port=port, use_reloader=False)
 
-# --- Game & GIF State ---
-games = {}          # chat_id -> game state
-dm_bowlers = {}     # bowler_user_id -> active group chat_id
-pending_gif_set = {}  # user_id -> {"chat_id": int, "number": int, "expires_at": float}
-chat_gifs = {}        # chat_id -> {0: file_id, ...}
+games = {}
+dm_bowlers = {}
+pending_gif_set = {}
+chat_gifs = {}
 
 SHOT_ANIMATIONS = {
     0: [
@@ -510,4 +508,9 @@ async def resolve_team_delivery(context: ContextTypes.DEFAULT_TYPE, chat_id: int
                 clear_chat_bowlers(chat_id)
                 await context.bot.send_message(
                     chat_id=group_msg_chat_id,
-                    
+                    text=f"**OUT!** (Group Bat `{b_num}` vs DM Bowl `{bowl_num}`)\n\n" + msg,
+                    parse_mode="Markdown"
+                )
+            else:
+                nb_list = game["team_a"] if game["batting_team"] == "A" else game["team_b"]
+                nbo_list = g
